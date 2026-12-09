@@ -2,12 +2,16 @@ package resources
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	"github.com/Daily-Nerd/terraform-provider-omada/internal/client"
+	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
+	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-framework/types"
+	"github.com/hashicorp/terraform-plugin-go/tftypes"
 )
 
 // TestNetwork_BuildFromModel_AllFields verifies every schema field on
@@ -170,7 +174,7 @@ func TestNetwork_ApplyToModel_InterfacePurposeAllFields(t *testing.T) {
 		RateLimit:          true,
 		ArpDetectionEnable: true,
 		DhcpV6Guard:        &client.DhcpGuardSettings{Enable: true},
-		DhcpGuard:          &client.DhcpGuardSettings{Enable: true},
+		DhcpGuard:          &client.NetworkDhcpGuard{Enable: true},
 		DHCPSettings: &client.DHCPSettings{
 			Enable:      true,
 			IPAddrStart: "10.10.10.100",
@@ -402,5 +406,198 @@ func TestNetwork_AccessControlRuleEnable_ReadMapsControllerValue(t *testing.T) {
 	if !state.AccessControlRule.ValueBool() {
 		t.Error("state.AccessControlRule should be true after controller returned true; " +
 			"Read must accept controller-owned value without inconsistency")
+	}
+}
+
+func TestNetwork_BuildFromModel_DhcpGuardServers(t *testing.T) {
+	tests := []struct {
+		name      string
+		primary   types.String
+		secondary types.String
+		wantSvr1  *string
+		wantSvr2  *string
+	}{
+		{"unconfigured (null) emits nothing", types.StringNull(), types.StringNull(), nil, nil},
+		{"unknown emits nothing", types.StringUnknown(), types.StringUnknown(), nil, nil},
+		{"configured values are sent", types.StringValue("10.40.0.1"), types.StringValue("10.40.0.2"), ptr("10.40.0.1"), ptr("10.40.0.2")},
+		{"configured empty is sent so it can clear", types.StringValue("10.40.0.1"), types.StringValue(""), ptr("10.40.0.1"), ptr("")},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var errs []error
+			got := buildNetworkFromModel(context.Background(), &NetworkResourceModel{
+				Name:                     types.StringValue("n"),
+				DhcpGuardEnable:          types.BoolValue(true),
+				DhcpGuardServerPrimary:   tt.primary,
+				DhcpGuardServerSecondary: tt.secondary,
+			}, &errs)
+			if got.DhcpGuard == nil {
+				t.Fatal("DhcpGuard nil")
+			}
+			if !equalStrPtr(got.DhcpGuard.DhcpSvr1, tt.wantSvr1) || !equalStrPtr(got.DhcpGuard.DhcpSvr2, tt.wantSvr2) {
+				t.Errorf("servers = %v/%v, want %v/%v", deref(got.DhcpGuard.DhcpSvr1), deref(got.DhcpGuard.DhcpSvr2), deref(tt.wantSvr1), deref(tt.wantSvr2))
+			}
+		})
+	}
+}
+
+func ptr(s string) *string { return &s }
+
+func deref(p *string) string {
+	if p == nil {
+		return "<nil>"
+	}
+	return *p
+}
+
+func equalStrPtr(a, b *string) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return *a == *b
+}
+
+func TestNetwork_ApplyToModel_DhcpGuardServers(t *testing.T) {
+	svr1, svr2 := "10.20.0.1", "10.20.0.2"
+	tests := []struct {
+		name  string
+		guard *client.NetworkDhcpGuard
+		want1 string
+		want2 string
+	}{
+		{"both present", &client.NetworkDhcpGuard{Enable: true, DhcpSvr1: &svr1, DhcpSvr2: &svr2}, svr1, svr2},
+		{"cleared secondary (key absent) reads back as empty, matching a configured empty string", &client.NetworkDhcpGuard{Enable: true, DhcpSvr1: &svr1}, svr1, ""},
+		{"only secondary present reads primary as empty", &client.NetworkDhcpGuard{Enable: false, DhcpSvr2: &svr2}, "", svr2},
+		{"guard object with no server keys reads both as empty", &client.NetworkDhcpGuard{}, "", ""},
+		{"no guard object reads as empty", nil, "", ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var m NetworkResourceModel
+			err := applyNetworkToModel(context.Background(), &m, &client.Network{Name: "n", Purpose: "vlan", DhcpGuard: tt.guard})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if m.DhcpGuardServerPrimary.ValueString() != tt.want1 || m.DhcpGuardServerPrimary.IsNull() {
+				t.Errorf("primary = %v, want %q", m.DhcpGuardServerPrimary, tt.want1)
+			}
+			if m.DhcpGuardServerSecondary.ValueString() != tt.want2 || m.DhcpGuardServerSecondary.IsNull() {
+				t.Errorf("secondary = %v, want %q", m.DhcpGuardServerSecondary, tt.want2)
+			}
+		})
+	}
+}
+
+func TestNetwork_ValidateDhcpGuardConfig(t *testing.T) {
+	tests := []struct {
+		name      string
+		enable    types.Bool
+		primary   types.String
+		secondary types.String
+		wantErr   bool
+	}{
+		{"enabled with explicit empty primary", types.BoolValue(true), types.StringValue(""), types.StringNull(), true},
+		{"enabled with primary", types.BoolValue(true), types.StringValue("10.0.0.1"), types.StringNull(), false},
+		{"enabled with unconfigured primary may come from controller", types.BoolValue(true), types.StringNull(), types.StringNull(), false},
+		{"enabled with unknown primary", types.BoolValue(true), types.StringUnknown(), types.StringNull(), false},
+		{"unknown enable with empty primary", types.BoolUnknown(), types.StringValue(""), types.StringNull(), false},
+		{"disabled with empty primary", types.BoolValue(false), types.StringValue(""), types.StringNull(), false},
+		{"invalid primary", types.BoolValue(false), types.StringValue("not-an-ip"), types.StringNull(), true},
+		{"ipv6 primary rejected", types.BoolValue(false), types.StringValue("fe80::1"), types.StringNull(), true},
+		{"invalid secondary", types.BoolValue(false), types.StringNull(), types.StringValue("300.1.1.1"), true},
+		{"empty secondary allowed", types.BoolValue(true), types.StringValue("10.0.0.1"), types.StringValue(""), false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := validateDhcpGuardConfig(tt.enable, tt.primary, tt.secondary)
+			if (err != nil) != tt.wantErr {
+				t.Errorf("err = %v, wantErr %v", err, tt.wantErr)
+			}
+		})
+	}
+}
+
+func TestNetwork_SchemaHasDhcpGuardServers(t *testing.T) {
+	var resp resource.SchemaResponse
+	(&NetworkResource{}).Schema(context.Background(), resource.SchemaRequest{}, &resp)
+	for _, name := range []string{"dhcp_guard_server_primary", "dhcp_guard_server_secondary"} {
+		a, ok := resp.Schema.Attributes[name].(schema.StringAttribute)
+		if !ok {
+			t.Fatalf("%s missing or not a string attribute", name)
+		}
+		if !a.Optional || !a.Computed {
+			t.Errorf("%s must be Optional+Computed", name)
+		}
+		if len(a.PlanModifiers) == 0 {
+			t.Errorf("%s needs UseStateForUnknown", name)
+		}
+	}
+}
+
+// validateNetworkConfig runs ValidateConfig against a config where every
+// attribute is null except the ones in set.
+func validateNetworkConfig(t *testing.T, set map[string]tftypes.Value) diag.Diagnostics {
+	t.Helper()
+	ctx := context.Background()
+	var sresp resource.SchemaResponse
+	(&NetworkResource{}).Schema(ctx, resource.SchemaRequest{}, &sresp)
+	objType := sresp.Schema.Type().TerraformType(ctx).(tftypes.Object)
+	vals := map[string]tftypes.Value{}
+	for name, typ := range objType.AttributeTypes {
+		vals[name] = tftypes.NewValue(typ, nil)
+	}
+	for k, v := range set {
+		vals[k] = v
+	}
+	var resp resource.ValidateConfigResponse
+	(&NetworkResource{}).ValidateConfig(ctx, resource.ValidateConfigRequest{
+		Config: tfsdk.Config{Schema: sresp.Schema, Raw: tftypes.NewValue(objType, vals)},
+	}, &resp)
+	return resp.Diagnostics
+}
+
+func TestNetwork_ValidateConfig_DhcpGuardWarning(t *testing.T) {
+	str := func(s string) tftypes.Value { return tftypes.NewValue(tftypes.String, s) }
+	boolV := func(b bool) tftypes.Value { return tftypes.NewValue(tftypes.Bool, b) }
+	unknownBool := tftypes.NewValue(tftypes.Bool, tftypes.UnknownValue)
+
+	tests := []struct {
+		name     string
+		set      map[string]tftypes.Value
+		wantWarn bool
+		wantErr  bool
+	}{
+		{"enabled, primary null: warn", map[string]tftypes.Value{"dhcp_guard_enable": boolV(true)}, true, false},
+		{"enabled, primary set: no warning", map[string]tftypes.Value{"dhcp_guard_enable": boolV(true), "dhcp_guard_server_primary": str("10.0.0.1")}, false, false},
+		{"disabled, primary null: no warning", map[string]tftypes.Value{"dhcp_guard_enable": boolV(false)}, false, false},
+		{"enable unknown, primary null: no warning", map[string]tftypes.Value{"dhcp_guard_enable": unknownBool}, false, false},
+		{"enable not configured: no warning", map[string]tftypes.Value{}, false, false},
+		{"enabled, explicit empty primary: error, not warning", map[string]tftypes.Value{"dhcp_guard_enable": boolV(true), "dhcp_guard_server_primary": str("")}, false, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			d := validateNetworkConfig(t, tt.set)
+			if d.HasError() != tt.wantErr {
+				t.Errorf("HasError = %v, want %v: %v", d.HasError(), tt.wantErr, d)
+			}
+			if got := d.WarningsCount() > 0; got != tt.wantWarn {
+				t.Errorf("warning = %v, want %v: %v", got, tt.wantWarn, d)
+			}
+			if tt.wantWarn && d.WarningsCount() > 0 {
+				w := d.Warnings()[0]
+				if !strings.Contains(w.Detail(), "blocks all DHCP") || !strings.Contains(w.Detail(), "dhcp_guard_server_primary") {
+					t.Errorf("warning detail not actionable: %q", w.Detail())
+				}
+			}
+		})
+	}
+}
+
+func TestNetwork_DhcpGuardEnableDescriptionStatesHazard(t *testing.T) {
+	var resp resource.SchemaResponse
+	(&NetworkResource{}).Schema(context.Background(), resource.SchemaRequest{}, &resp)
+	a := resp.Schema.Attributes["dhcp_guard_enable"].(schema.BoolAttribute)
+	if !strings.Contains(a.Description, "blocks ALL DHCP") {
+		t.Errorf("description missing hazard: %q", a.Description)
 	}
 }
