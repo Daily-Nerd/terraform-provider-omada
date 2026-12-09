@@ -3,8 +3,10 @@ package resources
 import (
 	"context"
 	"fmt"
+	"net/netip"
 
 	"github.com/Daily-Nerd/terraform-provider-omada/internal/client"
+	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/booldefault"
@@ -18,6 +20,7 @@ import (
 
 var _ resource.Resource = &NetworkResource{}
 var _ resource.ResourceWithImportState = &NetworkResource{}
+var _ resource.ResourceWithValidateConfig = &NetworkResource{}
 
 // NetworkResource manages an Omada LAN network / VLAN.
 type NetworkResource struct {
@@ -57,6 +60,10 @@ type NetworkResourceModel struct {
 	DHCPDnsSource    types.String `tfsdk:"dhcp_dns_source"`
 	DhcpDnsPrimary   types.String `tfsdk:"dhcp_dns_primary"`
 	DhcpDnsSecondary types.String `tfsdk:"dhcp_dns_secondary"`
+
+	// DHCP guard allow-list (dhcpGuard.dhcpSvr1 / dhcpSvr2 on the wire).
+	DhcpGuardServerPrimary   types.String `tfsdk:"dhcp_guard_server_primary"`
+	DhcpGuardServerSecondary types.String `tfsdk:"dhcp_guard_server_secondary"`
 
 	// GatewayMAC is the MAC address of the gateway device (e.g. ER707) that
 	// will host the L3 interface + DHCP for purpose=interface networks. Only
@@ -181,10 +188,26 @@ func (r *NetworkResource) Schema(_ context.Context, _ resource.SchemaRequest, re
 				Default:     booldefault.StaticBool(false),
 			},
 			"dhcp_guard_enable": schema.BoolAttribute{
-				Description: "Enable DHCPv4 guard. Drops rogue DHCPv4 server responses on this network.",
+				Description: "Enable DHCPv4 guard. Drops rogue DHCPv4 server responses on this network. DHCP guard is an allow-list: enabling it without an allowed server (`dhcp_guard_server_primary`) blocks ALL DHCP on this VLAN, so the provider refuses to apply that combination.",
 				Optional:    true,
 				Computed:    true,
 				Default:     booldefault.StaticBool(false),
+			},
+			"dhcp_guard_server_primary": schema.StringAttribute{
+				Optional:    true,
+				Computed:    true,
+				Description: "Primary trusted DHCPv4 server (IPv4) for DHCP guard. DHCP guard is an allow-list: enabling `dhcp_guard_enable` without a trusted server blocks ALL DHCP on this VLAN, so the provider refuses to apply that combination. When the attribute is removed from configuration, the value currently stored on the controller is kept (it is not cleared). To clear it, set the attribute to \"\" explicitly; the cleared state reads back as \"\".",
+				PlanModifiers: []planmodifier.String{
+					stringplanmodifier.UseStateForUnknown(),
+				},
+			},
+			"dhcp_guard_server_secondary": schema.StringAttribute{
+				Optional:    true,
+				Computed:    true,
+				Description: "Secondary trusted DHCPv4 server (IPv4) for DHCP guard. When the attribute is removed from configuration, the value currently stored on the controller is kept (it is not cleared). To clear it, set the attribute to \"\" explicitly; the cleared state reads back as \"\".",
+				PlanModifiers: []planmodifier.String{
+					stringplanmodifier.UseStateForUnknown(),
+				},
 			},
 			"dhcp_l2_relay_enable": schema.BoolAttribute{
 				Description: "Enable DHCP Layer-2 relay on this network.",
@@ -272,6 +295,70 @@ func (r *NetworkResource) Configure(_ context.Context, req resource.ConfigureReq
 	r.client = c
 }
 
+// buildNetworkDhcpGuard maps the guard attrs onto the wire type. A server
+// attr that is null/unknown is left nil so its key is not emitted (the
+// controller value survives the merge); a configured "" is an explicit clear,
+// which the client encodes as an ABSENT key (the controller rejects "" with
+// -1001 and reports "no server" as a missing key). Read maps the absent key
+// back to "", so a cleared server settles with no perpetual diff.
+func buildNetworkDhcpGuard(m *NetworkResourceModel) *client.NetworkDhcpGuard {
+	g := &client.NetworkDhcpGuard{Enable: m.DhcpGuardEnable.ValueBool()}
+	if !m.DhcpGuardServerPrimary.IsNull() && !m.DhcpGuardServerPrimary.IsUnknown() {
+		v := m.DhcpGuardServerPrimary.ValueString()
+		g.DhcpSvr1 = &v
+	}
+	if !m.DhcpGuardServerSecondary.IsNull() && !m.DhcpGuardServerSecondary.IsUnknown() {
+		v := m.DhcpGuardServerSecondary.ValueString()
+		g.DhcpSvr2 = &v
+	}
+	return g
+}
+
+// validateDhcpGuardConfig is the plan-time check. It only fails on values
+// that are known: an unconfigured primary may legitimately come from the
+// controller, so only an explicit "" with the guard on is rejected here.
+func validateDhcpGuardConfig(enable types.Bool, primary, secondary types.String) error {
+	for name, v := range map[string]types.String{"dhcp_guard_server_primary": primary, "dhcp_guard_server_secondary": secondary} {
+		if v.IsNull() || v.IsUnknown() || v.ValueString() == "" {
+			continue
+		}
+		addr, err := netip.ParseAddr(v.ValueString())
+		if err != nil || !addr.Is4() {
+			return fmt.Errorf("%s must be an IPv4 address, got %q", name, v.ValueString())
+		}
+	}
+	if !enable.IsNull() && !enable.IsUnknown() && enable.ValueBool() &&
+		!primary.IsNull() && !primary.IsUnknown() && primary.ValueString() == "" {
+		return fmt.Errorf("DHCP guard is on but dhcp_guard_server_primary is empty: the allow-list is empty and DHCP is blocked on this VLAN. Set dhcp_guard_server_primary, or set dhcp_guard_enable = false")
+	}
+	return nil
+}
+
+// ValidateConfig implements resource.ResourceWithValidateConfig.
+func (r *NetworkResource) ValidateConfig(ctx context.Context, req resource.ValidateConfigRequest, resp *resource.ValidateConfigResponse) {
+	var enable types.Bool
+	var primary, secondary types.String
+	resp.Diagnostics.Append(req.Config.GetAttribute(ctx, path.Root("dhcp_guard_enable"), &enable)...)
+	resp.Diagnostics.Append(req.Config.GetAttribute(ctx, path.Root("dhcp_guard_server_primary"), &primary)...)
+	resp.Diagnostics.Append(req.Config.GetAttribute(ctx, path.Root("dhcp_guard_server_secondary"), &secondary)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	if err := validateDhcpGuardConfig(enable, primary, secondary); err != nil {
+		resp.Diagnostics.AddAttributeError(path.Root("dhcp_guard_server_primary"), "Invalid DHCP guard configuration", err.Error())
+	}
+	// Non-blocking: a server may already exist on the controller out of band,
+	// in which case the apply succeeds. If not, the client refuses it.
+	if !enable.IsNull() && !enable.IsUnknown() && enable.ValueBool() && primary.IsNull() {
+		resp.Diagnostics.AddAttributeWarning(
+			path.Root("dhcp_guard_enable"),
+			"DHCP guard enabled without an allowed server",
+			"dhcp_guard_enable is true but dhcp_guard_server_primary is not set. DHCP guard is an allow-list, so enabling it with no allowed server blocks all DHCP on this VLAN. "+
+				"The apply only succeeds if the controller already holds a server for this network. Set dhcp_guard_server_primary, or set dhcp_guard_enable = false.",
+		)
+	}
+}
+
 // buildNetworkFromModel converts the Terraform model into the API client
 // struct. Shared between Create and Update.
 func buildNetworkFromModel(ctx context.Context, m *NetworkResourceModel, diags *[]error) *client.Network {
@@ -291,7 +378,7 @@ func buildNetworkFromModel(ctx context.Context, m *NetworkResourceModel, diags *
 		RateLimit:          m.RateLimitEnable.ValueBool(),
 		ArpDetectionEnable: m.ArpDetectionEnable.ValueBool(),
 		DhcpV6Guard:        &client.DhcpGuardSettings{Enable: m.DhcpV6GuardEnable.ValueBool()},
-		DhcpGuard:          &client.DhcpGuardSettings{Enable: m.DhcpGuardEnable.ValueBool()},
+		DhcpGuard:          buildNetworkDhcpGuard(m),
 	}
 	if !m.Purpose.IsNull() && !m.Purpose.IsUnknown() {
 		network.Purpose = m.Purpose.ValueString()
@@ -384,8 +471,16 @@ func applyNetworkToModel(ctx context.Context, m *NetworkResourceModel, n *client
 	} else {
 		m.DhcpV6GuardEnable = types.BoolValue(false)
 	}
+	m.DhcpGuardServerPrimary = types.StringValue("")
+	m.DhcpGuardServerSecondary = types.StringValue("")
 	if n.DhcpGuard != nil {
 		m.DhcpGuardEnable = types.BoolValue(n.DhcpGuard.Enable)
+		if n.DhcpGuard.DhcpSvr1 != nil {
+			m.DhcpGuardServerPrimary = types.StringValue(*n.DhcpGuard.DhcpSvr1)
+		}
+		if n.DhcpGuard.DhcpSvr2 != nil {
+			m.DhcpGuardServerSecondary = types.StringValue(*n.DhcpGuard.DhcpSvr2)
+		}
 	} else {
 		m.DhcpGuardEnable = types.BoolValue(false)
 	}
@@ -587,7 +682,7 @@ func buildInterfaceNetworkRequest(ctx context.Context, plan *NetworkResourceMode
 			DHCPSettings:         dhcp,
 			UpnpLanEnable:        false,
 			IGMPSnoopEnable:      plan.IGMPSnoopEnable.ValueBool(),
-			DhcpGuard:            client.DhcpGuardSettings{Enable: plan.DhcpGuardEnable.ValueBool()},
+			DhcpGuard:            *buildNetworkDhcpGuard(plan),
 			DhcpV6Guard:          client.DhcpGuardSettings{Enable: plan.DhcpV6GuardEnable.ValueBool()},
 			LanNetworkIPv6Config: client.LanNetworkIPv6Config{Proto: 0, Enable: 0},
 			QosQueueEnable:       false,

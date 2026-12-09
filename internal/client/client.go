@@ -172,6 +172,140 @@ type DhcpGuardSettings struct {
 	Enable bool `json:"enable"`
 }
 
+// NetworkDhcpGuard is the DHCPv4 guard object on a LAN network. It is a
+// dedicated type (not DhcpGuardSettings) because DhcpGuardSettings is shared
+// with dhcpv6Guard and port_profile dhcpL2RelaySettings; adding server fields
+// there would leak keys into those payloads.
+//
+// The controller replaces the whole nested object on PATCH, so fields the
+// provider does not manage (e.g. "mode") are captured in Extra on decode and
+// re-emitted on encode instead of being silently wiped.
+type NetworkDhcpGuard struct {
+	Enable bool
+	// DhcpSvr1/DhcpSvr2 are pointers so "not configured" (nil, key omitted)
+	// differs from "configured empty" (explicit clear: key omitted from the
+	// wire body, never sent as "").
+	DhcpSvr1 *string
+	DhcpSvr2 *string
+	// Extra holds every other key the controller returned (mode, future
+	// fields). Carried through verbatim.
+	Extra map[string]any
+}
+
+// MarshalJSON emits Extra first, then overlays the managed keys on top.
+func (g NetworkDhcpGuard) MarshalJSON() ([]byte, error) {
+	out := make(map[string]any, len(g.Extra)+3)
+	for k, v := range g.Extra {
+		out[k] = v
+	}
+	out["enable"] = g.Enable
+	// A pointer to "" is an explicit clear. The controller rejects "" with
+	// -1001 "Invalid Dhcp Guarding IP", and reports "no server" as an absent
+	// key, so a clear is expressed by omitting the key (the controller
+	// replaces the whole dhcpGuard object).
+	if g.DhcpSvr1 != nil && *g.DhcpSvr1 != "" {
+		out["dhcpSvr1"] = *g.DhcpSvr1
+	}
+	if g.DhcpSvr2 != nil && *g.DhcpSvr2 != "" {
+		out["dhcpSvr2"] = *g.DhcpSvr2
+	}
+	return json.Marshal(out)
+}
+
+// UnmarshalJSON splits the object into managed fields and Extra.
+func (g *NetworkDhcpGuard) UnmarshalJSON(data []byte) error {
+	raw, err := decodeRawObject(data)
+	if err != nil {
+		return err
+	}
+	*g = NetworkDhcpGuard{}
+	for k, v := range raw {
+		switch k {
+		case "enable":
+			b, _ := v.(bool)
+			g.Enable = b
+		case "dhcpSvr1":
+			if str, ok := v.(string); ok {
+				g.DhcpSvr1 = &str
+			}
+		case "dhcpSvr2":
+			if str, ok := v.(string); ok {
+				g.DhcpSvr2 = &str
+			}
+		default:
+			if g.Extra == nil {
+				g.Extra = map[string]any{}
+			}
+			g.Extra[k] = v
+		}
+	}
+	return nil
+}
+
+// overlayNetworkDhcpGuard overlays plan onto current: plan's managed fields
+// win, servers the plan leaves nil fall back to current, and Extra keys are
+// merged (plan wins on conflict).
+func overlayNetworkDhcpGuard(current *NetworkDhcpGuard, plan NetworkDhcpGuard) NetworkDhcpGuard {
+	merged := plan
+	merged.Extra = map[string]any{}
+	if current != nil {
+		for k, v := range current.Extra {
+			merged.Extra[k] = v
+		}
+		if merged.DhcpSvr1 == nil {
+			merged.DhcpSvr1 = current.DhcpSvr1
+		}
+		if merged.DhcpSvr2 == nil {
+			merged.DhcpSvr2 = current.DhcpSvr2
+		}
+	}
+	for k, v := range plan.Extra {
+		merged.Extra[k] = v
+	}
+	return merged
+}
+
+// decodeRawObject decodes a JSON object preserving number precision.
+func decodeRawObject(data []byte) (map[string]any, error) {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.UseNumber()
+	var m map[string]any
+	if err := dec.Decode(&m); err != nil {
+		return nil, err
+	}
+	return m, nil
+}
+
+// deepMergeMaps overlays src onto dst in place: objects present on both
+// sides merge key by key, everything else (scalars, arrays, type changes) is
+// replaced by src. Keys only in dst survive, which is the point: the
+// controller replaces nested objects on PATCH, so unmodeled fields must be
+// carried through by us.
+func deepMergeMaps(dst, src map[string]any) {
+	for k, sv := range src {
+		sm, sIsMap := sv.(map[string]any)
+		dm, dIsMap := dst[k].(map[string]any)
+		if sIsMap && dIsMap {
+			deepMergeMaps(dm, sm)
+			continue
+		}
+		dst[k] = sv
+	}
+}
+
+// errDhcpGuardNoServer is returned instead of applying a config that would
+// make the controller drop every DHCP reply on the VLAN.
+const errDhcpGuardNoServer = "DHCP is blocked on this VLAN because the DHCP guard allow-list is empty: " +
+	"set dhcp_guard_server_primary to the DHCP server's IP, or set dhcp_guard_enable = false"
+
+// checkDhcpGuardAllowList rejects an enabled guard with no primary server.
+func checkDhcpGuardAllowList(g NetworkDhcpGuard) error {
+	if g.Enable && (g.DhcpSvr1 == nil || *g.DhcpSvr1 == "") {
+		return fmt.Errorf("%s", errDhcpGuardNoServer)
+	}
+	return nil
+}
+
 // Network represents a LAN network / VLAN configuration.
 type Network struct {
 	ID              string        `json:"id,omitempty"`
@@ -206,7 +340,7 @@ type Network struct {
 	// DHCP guard nested toggles. Both unconditionally serialized so the
 	// controller never sees a missing key.
 	DhcpV6Guard       *DhcpGuardSettings `json:"dhcpv6Guard,omitempty"`
-	DhcpGuard         *DhcpGuardSettings `json:"dhcpGuard,omitempty"`
+	DhcpGuard         *NetworkDhcpGuard  `json:"dhcpGuard,omitempty"`
 	DhcpL2RelayEnable bool               `json:"dhcpL2RelayEnable"`
 
 	// Feature toggles
@@ -237,6 +371,14 @@ type Network struct {
 	// IP plan; sending zeros — or omitting them — triggers -1001.
 	TotalIpNum    int `json:"totalIpNum,omitempty"`
 	DhcpServerNum int `json:"dhcpServerNum,omitempty"`
+}
+
+// guardOrNil is nil-safe access to the DHCPv4 guard of a possibly nil network.
+func (n *Network) guardOrNil() *NetworkDhcpGuard {
+	if n == nil {
+		return nil
+	}
+	return n.DhcpGuard
 }
 
 // WlanGroup represents a wireless LAN group.
@@ -829,6 +971,29 @@ func (c *Client) GetNetwork(ctx context.Context, siteID, networkID string) (*Net
 	return nil, fmt.Errorf("network %q not found", networkID)
 }
 
+// getNetworkRaw returns the network as untyped JSON so callers can carry
+// through fields the typed Network does not model.
+func (c *Client) getNetworkRaw(ctx context.Context, siteID, networkID string) (map[string]any, error) {
+	resp, err := c.doSiteRequestWithParams(ctx, siteID, http.MethodGet, "/setting/lan/networks", "&currentPage=1&currentPageSize=100", nil)
+	if err != nil {
+		return nil, err
+	}
+	var items []json.RawMessage
+	if err := decodePaginatedData(resp.Result, &items); err != nil {
+		return nil, fmt.Errorf("decoding networks: %w", err)
+	}
+	for _, item := range items {
+		m, err := decodeRawObject(item)
+		if err != nil {
+			return nil, fmt.Errorf("decoding network: %w", err)
+		}
+		if id, _ := m["id"].(string); id == networkID {
+			return m, nil
+		}
+	}
+	return nil, fmt.Errorf("network %q not found", networkID)
+}
+
 // CreateNetwork creates a new LAN network, or adopts an existing one with the
 // same name (the controller auto-creates a "Default" network on site creation).
 // InterfaceNetworkCreateRequest is the body for POST
@@ -888,7 +1053,7 @@ type InterfaceLanNetwork struct {
 	DHCPSettings         *InterfaceDHCPSettings `json:"dhcpSettings,omitempty"`
 	UpnpLanEnable        bool                   `json:"upnpLanEnable"`
 	IGMPSnoopEnable      bool                   `json:"igmpSnoopEnable"`
-	DhcpGuard            DhcpGuardSettings      `json:"dhcpGuard"`
+	DhcpGuard            NetworkDhcpGuard       `json:"dhcpGuard"`
 	DhcpV6Guard          DhcpGuardSettings      `json:"dhcpv6Guard"`
 	LanNetworkIPv6Config LanNetworkIPv6Config   `json:"lanNetworkIpv6Config"`
 	QosQueueEnable       bool                   `json:"qosQueueEnable"`
@@ -976,6 +1141,9 @@ type InterfaceNetworkCreateResult struct {
 //
 // And does NOT use the ?token= query param.
 func (c *Client) CreateInterfaceNetwork(ctx context.Context, siteID string, req *InterfaceNetworkCreateRequest) (*Network, error) {
+	if err := checkDhcpGuardAllowList(req.LanNetwork.DhcpGuard); err != nil {
+		return nil, err
+	}
 	// Adopt pattern: check for an existing network with the same name.
 	existing, err := c.ListNetworks(ctx, siteID)
 	if err != nil {
@@ -1059,6 +1227,12 @@ func (c *Client) CreateInterfaceNetwork(ctx context.Context, siteID string, req 
 // "user-controlled" vs "controller-managed". Adding a new user-facing
 // attribute to the network resource means overlaying it here too.
 func mergeInterfaceLanNetwork(current *Network, plan *InterfaceLanNetwork, networkID string) InterfaceLanNetwork {
+	// The openapi/v1 dhcpGuard shape was never verified live, so this path
+	// sends only enable/dhcpSvr1/dhcpSvr2 (Extra such as mode is dropped).
+	// The legacy PATCH path keeps carrying Extra.
+	guard := overlayNetworkDhcpGuard(current.guardOrNil(), plan.DhcpGuard)
+	guard.Extra = nil
+
 	merged := InterfaceLanNetwork{
 		// id is REQUIRED in the body for /check and /confirm — URL alone
 		// is not enough.
@@ -1072,7 +1246,7 @@ func mergeInterfaceLanNetwork(current *Network, plan *InterfaceLanNetwork, netwo
 		Vlan:                 plan.Vlan,
 		GatewaySubnet:        plan.GatewaySubnet,
 		IGMPSnoopEnable:      plan.IGMPSnoopEnable,
-		DhcpGuard:            plan.DhcpGuard,
+		DhcpGuard:            guard,
 		DhcpV6Guard:          plan.DhcpV6Guard,
 		LanNetworkIPv6Config: plan.LanNetworkIPv6Config,
 		Isolation:            plan.Isolation,
@@ -1258,6 +1432,9 @@ func (c *Client) UpdateInterfaceNetwork(ctx context.Context, siteID, networkID s
 		return nil, fmt.Errorf("loading current network for update: %w", err)
 	}
 	req.LanNetwork = mergeInterfaceLanNetwork(current, &req.LanNetwork, networkID)
+	if err := checkDhcpGuardAllowList(req.LanNetwork.DhcpGuard); err != nil {
+		return nil, err
+	}
 
 	base := fmt.Sprintf("%s/openapi/v1/%s/sites/%s/networks/%s", c.baseURL, c.omadacID, siteID, networkID)
 
@@ -1434,6 +1611,12 @@ func (c *Client) CreateNetwork(ctx context.Context, siteID string, network *Netw
 		}
 	}
 
+	if network.DhcpGuard != nil {
+		if err := checkDhcpGuardAllowList(*network.DhcpGuard); err != nil {
+			return nil, err
+		}
+	}
+
 	resp, err := c.doSiteRequest(ctx, siteID, http.MethodPost, "/setting/lan/networks", network)
 	if err != nil {
 		return nil, err
@@ -1476,7 +1659,45 @@ func (c *Client) UpdateNetwork(ctx context.Context, siteID, networkID string, ne
 	c.createMu.Lock()
 	defer c.createMu.Unlock()
 
-	resp, err := c.doSiteRequest(ctx, siteID, http.MethodPatch, fmt.Sprintf("/setting/lan/networks/%s", networkID), network)
+	// Read-modify-write on raw JSON. The controller replaces nested objects
+	// on PATCH, so a body built only from typed structs wipes every field the
+	// provider does not model (dhcpGuard.mode, dhcpSvr*, future fields).
+	rawCurrent, err := c.getNetworkRaw(ctx, siteID, networkID)
+	if err != nil {
+		return nil, fmt.Errorf("loading current network for update: %w", err)
+	}
+	payloadJSON, err := json.Marshal(network)
+	if err != nil {
+		return nil, fmt.Errorf("encoding network payload: %w", err)
+	}
+	payload, err := decodeRawObject(payloadJSON)
+	if err != nil {
+		return nil, fmt.Errorf("re-decoding network payload: %w", err)
+	}
+	deepMergeMaps(rawCurrent, payload)
+
+	// deepMergeMaps keeps keys only present in dst, so an explicit clear
+	// (omitted by MarshalJSON) must also be removed from the current object.
+	if network != nil && network.DhcpGuard != nil {
+		if g, ok := rawCurrent["dhcpGuard"].(map[string]any); ok {
+			if network.DhcpGuard.DhcpSvr1 != nil && *network.DhcpGuard.DhcpSvr1 == "" {
+				delete(g, "dhcpSvr1")
+			}
+			if network.DhcpGuard.DhcpSvr2 != nil && *network.DhcpGuard.DhcpSvr2 == "" {
+				delete(g, "dhcpSvr2")
+			}
+		}
+	}
+
+	if g, ok := rawCurrent["dhcpGuard"].(map[string]any); ok {
+		if en, _ := g["enable"].(bool); en {
+			if svr, _ := g["dhcpSvr1"].(string); svr == "" {
+				return nil, fmt.Errorf("%s", errDhcpGuardNoServer)
+			}
+		}
+	}
+
+	resp, err := c.doSiteRequest(ctx, siteID, http.MethodPatch, fmt.Sprintf("/setting/lan/networks/%s", networkID), rawCurrent)
 	if err != nil {
 		return nil, err
 	}
