@@ -141,6 +141,9 @@ type DHCPSettings struct {
 	// PriDns / SecondaryDns are the per-network DNS servers handed out as
 	// DHCP option 6 when Dhcpns == "manual". Empty strings are stripped via
 	// omitempty so the controller falls back to gateway DNS in "auto" mode.
+	// Wire names (dhcpns, priDns, sndDns) are pinned by
+	// testdata/network_confirm_dhcp_manual_dns.json, captured from the
+	// controller UI's PUT .../networks/{id}/confirm.
 	// Previous field names (Dhcpns1/Dhcpns2 with tags dhcpns1/dhcpns2) were
 	// wrong — the controller's /api/v2 GET emits openapi/v1-style tags, so
 	// the old names silently dropped priDns on Read after Update.
@@ -1090,6 +1093,9 @@ type InterfaceLanNetwork struct {
 //     in legacy, conflated; openapi/v1 keeps the source distinct)
 //   - "priDns"       — primary DNS handed out to clients
 //   - "sndDns"        — secondary DNS
+//
+// Source of truth: internal/client/testdata/network_confirm_dhcp_manual_dns.json,
+// captured from the controller UI's PUT .../networks/{id}/confirm.
 //
 // Sending the legacy dhcpns1/dhcpns2 tags here makes the controller silently
 // treat the request as "DNS source unchanged" and ignore the overrides.
