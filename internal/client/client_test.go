@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 )
@@ -1365,7 +1366,7 @@ func TestUpdateIPGroup(t *testing.T) {
 	}
 
 	server := mockOmadaServer(t, map[string]http.HandlerFunc{
-		"/sites/site-1/setting/profiles/groups/ipg-1": func(w http.ResponseWriter, r *http.Request) {
+		"/sites/site-1/setting/profiles/groups/0/ipg-1": func(w http.ResponseWriter, r *http.Request) {
 			if r.Method != http.MethodPut {
 				t.Errorf("expected PUT, got %s", r.Method)
 			}
@@ -1379,7 +1380,7 @@ func TestUpdateIPGroup(t *testing.T) {
 	c := newTestClient(t, server)
 
 	input := &IPGroup{Name: "Updated Group", Type: 0, IPList: []IPGroupEntry{{IP: "10.0.0.0", Mask: 8}}}
-	got, err := c.UpdateIPGroup(context.Background(), "site-1", "ipg-1", input)
+	got, err := c.UpdateIPGroup(context.Background(), "site-1", 0, "ipg-1", input)
 	if err != nil {
 		t.Fatalf("UpdateIPGroup: %v", err)
 	}
@@ -1394,7 +1395,7 @@ func TestUpdateIPGroup_EmptyResult(t *testing.T) {
 	}
 
 	server := mockOmadaServer(t, map[string]http.HandlerFunc{
-		"/sites/site-1/setting/profiles/groups/ipg-1": func(w http.ResponseWriter, r *http.Request) {
+		"/sites/site-1/setting/profiles/groups/0/ipg-1": func(w http.ResponseWriter, r *http.Request) {
 			if r.Method == http.MethodPut {
 				json.NewEncoder(w).Encode(APIResponse{
 					ErrorCode: 0,
@@ -1414,7 +1415,7 @@ func TestUpdateIPGroup_EmptyResult(t *testing.T) {
 	c := newTestClient(t, server)
 
 	input := &IPGroup{Name: "Refreshed Group", Type: 0}
-	got, err := c.UpdateIPGroup(context.Background(), "site-1", "ipg-1", input)
+	got, err := c.UpdateIPGroup(context.Background(), "site-1", 0, "ipg-1", input)
 	if err != nil {
 		t.Fatalf("UpdateIPGroup (empty result): %v", err)
 	}
@@ -1655,7 +1656,7 @@ func TestIPGroup_UpdateUsesPUT(t *testing.T) {
 	}
 
 	server := mockOmadaServer(t, map[string]http.HandlerFunc{
-		"/sites/site-1/setting/profiles/groups/ipg-1": func(w http.ResponseWriter, r *http.Request) {
+		"/sites/site-1/setting/profiles/groups/0/ipg-1": func(w http.ResponseWriter, r *http.Request) {
 			if r.Method != http.MethodPut {
 				t.Errorf("expected PUT on profiles/groups/{id}, got %s", r.Method)
 			}
@@ -1669,7 +1670,7 @@ func TestIPGroup_UpdateUsesPUT(t *testing.T) {
 	c := newTestClient(t, server)
 
 	input := &IPGroup{Name: "Updated Group", Type: 0, IPList: []IPGroupEntry{{IP: "10.0.0.0", Mask: 8}}}
-	got, err := c.UpdateIPGroup(context.Background(), "site-1", "ipg-1", input)
+	got, err := c.UpdateIPGroup(context.Background(), "site-1", 0, "ipg-1", input)
 	if err != nil {
 		t.Fatalf("UpdateIPGroup v6: %v", err)
 	}
@@ -3130,5 +3131,142 @@ func TestUpdateSwitchPortV2_SendsMirrorFields(t *testing.T) {
 	}
 	if !strings.Contains(captured, `"operation":"mirroring"`) || !strings.Contains(captured, `"mirroredPorts":[1,3,5]`) {
 		t.Errorf("PATCH body missing mirror fields: %s", captured)
+	}
+}
+
+// TestIPGroup_SingleGroupPaths pins the exact method and path for every
+// operation that addresses one IP group. The controller answers -1600
+// "Unsupported request path" unless the {groupType} segment is present, so
+// update and delete must both go through the same path builder.
+func TestIPGroup_SingleGroupPaths(t *testing.T) {
+	const prefix = "/test-omadac-id/api/v2/sites/site-1/setting/profiles/groups/"
+	tests := []struct {
+		name       string
+		call       func(c *Client) error
+		wantMethod string
+		wantPath   string
+	}{
+		{
+			name: "update type 0",
+			call: func(c *Client) error {
+				_, err := c.UpdateIPGroup(context.Background(), "site-1", 0, "ipg-1", &IPGroup{Name: "g"})
+				return err
+			},
+			wantMethod: http.MethodPut,
+			wantPath:   prefix + "0/ipg-1",
+		},
+		{
+			name: "update type 1",
+			call: func(c *Client) error {
+				_, err := c.UpdateIPGroup(context.Background(), "site-1", 1, "ipg-2", &IPGroup{Name: "g"})
+				return err
+			},
+			wantMethod: http.MethodPut,
+			wantPath:   prefix + "1/ipg-2",
+		},
+		{
+			name: "delete type 0",
+			call: func(c *Client) error {
+				return c.DeleteIPGroup(context.Background(), "site-1", 0, "ipg-1")
+			},
+			wantMethod: http.MethodDelete,
+			wantPath:   prefix + "0/ipg-1",
+		},
+		{
+			name: "delete type 1",
+			call: func(c *Client) error {
+				return c.DeleteIPGroup(context.Background(), "site-1", 1, "ipg-2")
+			},
+			wantMethod: http.MethodDelete,
+			wantPath:   prefix + "1/ipg-2",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var gotMethod, gotPath string
+			server := mockOmadaServer(t, map[string]http.HandlerFunc{
+				"/sites/site-1/setting/profiles/groups/": func(w http.ResponseWriter, r *http.Request) {
+					if r.Method != http.MethodGet { // ignore the follow-up re-read
+						gotMethod, gotPath = r.Method, r.URL.Path
+					}
+					json.NewEncoder(w).Encode(APIResponse{ErrorCode: 0, Result: json.RawMessage(`{"id":"x","name":"g","type":0,"ipList":[]}`)})
+				},
+			})
+			defer server.Close()
+			c := newTestClient(t, server)
+
+			if err := tt.call(c); err != nil {
+				t.Fatalf("call: %v", err)
+			}
+			if gotMethod != tt.wantMethod || gotPath != tt.wantPath {
+				t.Errorf("got %s %s, want %s %s", gotMethod, gotPath, tt.wantMethod, tt.wantPath)
+			}
+		})
+	}
+}
+
+// TestGetSwitchPort_ConfiguredVsLiveSpeed uses a sanitized capture of port 11
+// on an SG3218XP-M2: the link negotiated 1000M full (api/v2 speed=3, portStatus
+// linkSpeed=3) while the configured linkSpeed/duplex is auto (0/0) because the
+// port follows its profile. The read must expose both, separately.
+func TestGetSwitchPort_ConfiguredVsLiveSpeed(t *testing.T) {
+	cfg, err := os.ReadFile("testdata/switch_config_port11_live1000.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	detail, err := os.ReadFile("testdata/switch_port_detail_link1000_auto.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const mac = "B8-FB-B3-7F-45-C8"
+	server := mockOmadaServer(t, map[string]http.HandlerFunc{
+		"/sites/site-1/switches/" + mac: func(w http.ResponseWriter, r *http.Request) {
+			var env struct{ Result json.RawMessage }
+			_ = json.Unmarshal(cfg, &env)
+			json.NewEncoder(w).Encode(APIResponse{ErrorCode: 0, Result: env.Result})
+		},
+		"/sites/site-1/switches/" + mac + "/ports/11": func(w http.ResponseWriter, r *http.Request) {
+			var env struct{ Result json.RawMessage }
+			_ = json.Unmarshal(detail, &env)
+			json.NewEncoder(w).Encode(APIResponse{ErrorCode: 0, Result: env.Result})
+		},
+	})
+	defer server.Close()
+	c := newTestClient(t, server)
+
+	p, err := c.GetSwitchPort(context.Background(), "site-1", mac, 11)
+	if err != nil {
+		t.Fatalf("GetSwitchPort: %v", err)
+	}
+	if p.Speed != 3 {
+		t.Errorf("live Speed = %d, want 3", p.Speed)
+	}
+	if p.LinkSpeed == nil || *p.LinkSpeed != 0 || p.Duplex == nil || *p.Duplex != 0 {
+		t.Errorf("configured linkSpeed/duplex = %v/%v, want 0/0", p.LinkSpeed, p.Duplex)
+	}
+}
+
+// TestSwitchSpeeds_Table pins the code table and its round trip.
+func TestSwitchSpeeds_Table(t *testing.T) {
+	tests := []struct {
+		code, linkSpeed, duplex int
+	}{
+		{0, 0, 0}, {1, 1, 1}, {2, 1, 2}, {3, 2, 1}, {4, 2, 2}, {5, 3, 2}, {6, 4, 2}, {7, 5, 2},
+	}
+	for _, tt := range tests {
+		ls, d := SpeedToLinkDuplex(tt.code)
+		if ls != tt.linkSpeed || d != tt.duplex {
+			t.Errorf("SpeedToLinkDuplex(%d) = (%d,%d), want (%d,%d)", tt.code, ls, d, tt.linkSpeed, tt.duplex)
+		}
+		code, ok := LinkDuplexToSpeed(tt.linkSpeed, tt.duplex)
+		if !ok || code != tt.code {
+			t.Errorf("LinkDuplexToSpeed(%d,%d) = (%d,%v), want (%d,true)", tt.linkSpeed, tt.duplex, code, ok, tt.code)
+		}
+	}
+	if _, ok := LinkDuplexToSpeed(3, 0); ok {
+		t.Error("1000M with auto duplex must have no speed code")
+	}
+	if ls, d := SpeedToLinkDuplex(99); ls != 0 || d != 0 {
+		t.Errorf("unknown code = (%d,%d), want (0,0)", ls, d)
 	}
 }

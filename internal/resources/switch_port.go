@@ -190,11 +190,11 @@ func (r *SwitchPortResource) Schema(_ context.Context, _ resource.SchemaRequest,
 				Default:     booldefault.StaticBool(false),
 			},
 			"speed": schema.Int64Attribute{
-				Description: "Port speed code: 0=auto-negotiate, 1=10Mb HD, 2=10Mb FD, 3=100Mb HD, " +
-					"4=100Mb FD, 5=1Gb FD, 6=2.5Gb FD, 7=5Gb FD, 8=10Gb FD. Specific code support " +
-					"depends on the switch model. Leave unset to accept the controller's reported " +
-					"value (avoids plan/apply drift). Suspected to behave as a status field on read " +
-					"— see GitHub issue #40 for the API discovery thread.",
+				Description: "Configured port speed code (" + client.SpeedCodeDescription() + "). " +
+					"Specific code support depends on the switch model. This is the configured " +
+					"value, not the negotiated link speed; the controller's api/v2 `speed` field " +
+					"reports the live link and is not used here. When profile_override_enable is " +
+					"false the port follows its profile and the configured value reads as 0.",
 				Optional: true,
 				Computed: true,
 				PlanModifiers: []planmodifier.Int64{
@@ -411,7 +411,17 @@ func applySwitchPortToModel(ctx context.Context, m *SwitchPortResourceModel, p *
 	m.NetworkTagsSetting = types.Int64Value(int64(p.NetworkTagsSetting))
 	m.VoiceNetworkEnable = types.BoolValue(p.VoiceNetworkEnable)
 	m.VoiceDscpEnable = types.BoolValue(p.VoiceDscpEnable)
-	m.Speed = types.Int64Value(int64(p.Speed))
+	// speed is the CONFIGURED code, derived from the configured linkSpeed/duplex.
+	// api/v2 `speed` is the live negotiated link speed and must never be read
+	// into a user-configurable attribute.
+	if p.LinkSpeed != nil && p.Duplex != nil {
+		if code, ok := client.LinkDuplexToSpeed(*p.LinkSpeed, *p.Duplex); ok {
+			m.Speed = types.Int64Value(int64(code))
+		}
+	}
+	if m.Speed.IsNull() || m.Speed.IsUnknown() {
+		m.Speed = types.Int64Value(0)
+	}
 
 	operation := p.Operation
 	if operation == "" {

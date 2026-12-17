@@ -1,0 +1,29 @@
+{
+  "errorCode": 0,
+  "msg": "Success.",
+  "result": {
+    "mac": "B8-FB-B3-7F-45-C8",
+    "type": "switch",
+    "es": false,
+    "model": "SG3218XP-M2",
+    "ports": [
+      {
+        "port": 11,
+        "name": "uplink-port",
+        "disable": false,
+        "type": 1,
+        "maxSpeed": 4,
+        "networkTagsSetting": 2,
+        "voiceNetworkEnable": false,
+        "voiceDscpEnable": false,
+        "profileOverrideEnable": false,
+        "profileVlanOverrideEnable": false,
+        "operation": "switching",
+        "speed": 3,
+        "tagNetworkIds": [],
+        "untagNetworkIds": [],
+        "profileId": "profile-1"
+      }
+    ]
+  }
+}

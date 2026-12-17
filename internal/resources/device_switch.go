@@ -135,7 +135,7 @@ var switchPortSchema = schema.NestedAttributeObject{
 			ElementType: types.StringType,
 		},
 		"speed": schema.Int64Attribute{
-			Description: "Port speed: 0=Auto, 1=10M, 2=100M, 3=1000M. Read-only.",
+			Description: "Live negotiated link speed (" + client.LinkSpeedEnumDescription() + "). Read-only observation, not the configured speed.",
 			Computed:    true,
 		},
 		"voice_network_enable": schema.BoolAttribute{

@@ -6,7 +6,12 @@ import (
 	"testing"
 
 	"github.com/Daily-Nerd/terraform-provider-omada/internal/client"
+	"github.com/hashicorp/terraform-plugin-framework/attr"
+	"github.com/hashicorp/terraform-plugin-framework/resource"
+	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
+	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/hashicorp/terraform-plugin-framework/types/basetypes"
+	"github.com/hashicorp/terraform-plugin-go/tftypes"
 )
 
 // =============================================================================
@@ -166,5 +171,78 @@ func TestSetStateFromAPI_AlwaysProducesCanonicalCIDR(t *testing.T) {
 	want1 := "10.10.70.98/32"
 	if got := model.IPList[1].IP.ValueString(); got != want1 {
 		t.Errorf("IPList[1].IP = %q, want %q", got, want1)
+	}
+}
+
+// =============================================================================
+// ModifyPlan: computed `type` must not show "(known after apply)" on update
+// =============================================================================
+
+func ipGroupPlanFor(t *testing.T, r *IPGroupResource, m IPGroupResourceModel) (resource.SchemaResponse, tfsdk.Plan) {
+	t.Helper()
+	ctx := context.Background()
+	var sresp resource.SchemaResponse
+	r.Schema(ctx, resource.SchemaRequest{}, &sresp)
+	plan := tfsdk.Plan{Schema: sresp.Schema, Raw: tftypes.NewValue(sresp.Schema.Type().TerraformType(ctx), nil)}
+	if diags := plan.Set(ctx, &m); diags.HasError() {
+		t.Fatalf("plan.Set: %v", diags)
+	}
+	return sresp, plan
+}
+
+func ipGroupEntry(ip string, ports ...string) IPGroupEntryModel {
+	e := IPGroupEntryModel{
+		IP:       IPCIDRStringValue{StringValue: basetypes.NewStringValue(ip)},
+		PortList: types.ListNull(types.StringType),
+	}
+	if len(ports) > 0 {
+		vals := make([]attr.Value, len(ports))
+		for i, p := range ports {
+			vals[i] = types.StringValue(p)
+		}
+		e.PortList = types.ListValueMust(types.StringType, vals)
+	}
+	return e
+}
+
+// TestIPGroup_ModifyPlan_TypeIsKnownOnUpdate asserts that an in-place update
+// plans a concrete `type` derived from ip_list (the same owner Create/Update
+// use), instead of leaving it unknown. The type is not frozen: adding ports
+// legitimately moves a group from type 0 to type 1.
+func TestIPGroup_ModifyPlan_TypeIsKnownOnUpdate(t *testing.T) {
+	tests := []struct {
+		name    string
+		entries []IPGroupEntryModel
+		want    int64
+	}{
+		{"ip only stays 0", []IPGroupEntryModel{ipGroupEntry("10.0.0.0/24")}, 0},
+		{"ports move to 1", []IPGroupEntryModel{ipGroupEntry("10.0.0.0/24", "80", "7000-7100")}, 1},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := context.Background()
+			r := &IPGroupResource{}
+			m := IPGroupResourceModel{
+				ID:     types.StringValue("ipg-1"),
+				SiteID: types.StringValue("site-1"),
+				Name:   types.StringValue("g"),
+				Type:   types.Int64Unknown(), // what the framework plans for an unmodified Computed attr on diff
+				IPList: tt.entries,
+			}
+			sresp, plan := ipGroupPlanFor(t, r, m)
+			state := tfsdk.State{Schema: sresp.Schema, Raw: plan.Raw}
+			req := resource.ModifyPlanRequest{Plan: plan, State: state}
+			resp := &resource.ModifyPlanResponse{Plan: plan}
+
+			r.ModifyPlan(ctx, req, resp)
+
+			var got IPGroupResourceModel
+			if diags := resp.Plan.Get(ctx, &got); diags.HasError() {
+				t.Fatalf("plan.Get: %v", diags)
+			}
+			if got.Type.IsUnknown() || got.Type.ValueInt64() != tt.want {
+				t.Errorf("planned type = %s, want known %d", got.Type, tt.want)
+			}
+		})
 	}
 }

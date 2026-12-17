@@ -45,6 +45,7 @@ func ipGroupTypeForEntries(entries []IPGroupEntryModel) int {
 
 var _ resource.Resource = &IPGroupResource{}
 var _ resource.ResourceWithImportState = &IPGroupResource{}
+var _ resource.ResourceWithModifyPlan = &IPGroupResource{}
 
 // IPGroupResource manages an IP/Port group on the Omada Controller.
 type IPGroupResource struct {
@@ -94,7 +95,7 @@ func (r *IPGroupResource) Schema(_ context.Context, _ resource.SchemaRequest, re
 			},
 			"type": schema.Int64Attribute{
 				Description: "The group type. 0 = IP-only group, 1 = IP/Port group. Computed from whether any entry has ports.",
-				Computed:    true,
+				Computed:    true, // planned in ModifyPlan
 			},
 			"ip_list": schema.ListNestedAttribute{
 				Description: "List of IP address and port combinations.",
@@ -118,6 +119,29 @@ func (r *IPGroupResource) Schema(_ context.Context, _ resource.SchemaRequest, re
 			},
 		},
 	}
+}
+
+// ModifyPlan plans the computed `type` from ip_list, using the same
+// ipGroupTypeForEntries that Create and Update send to the controller. Without
+// it the framework re-marks `type` unknown on every in-place update, which
+// renders as "0 -> (known after apply)". UseStateForUnknown is deliberately not
+// used: type is derived, and adding ports moves a group from 0 to 1.
+func (r *IPGroupResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
+	if req.Plan.Raw.IsNull() { // destroy
+		return
+	}
+	var plan IPGroupResourceModel
+	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	for _, e := range plan.IPList {
+		if e.PortList.IsUnknown() {
+			return // cannot derive the type yet; leave it unknown
+		}
+	}
+	plan.Type = types.Int64Value(int64(ipGroupTypeForEntries(plan.IPList)))
+	resp.Diagnostics.Append(resp.Plan.Set(ctx, &plan)...)
 }
 
 func (r *IPGroupResource) Configure(_ context.Context, req resource.ConfigureRequest, resp *resource.ConfigureResponse) {
@@ -216,7 +240,7 @@ func (r *IPGroupResource) Update(ctx context.Context, req resource.UpdateRequest
 		IPList: ipList,
 	}
 
-	updated, err := r.client.UpdateIPGroup(ctx, siteID, state.ID.ValueString(), group)
+	updated, err := r.client.UpdateIPGroup(ctx, siteID, int(state.Type.ValueInt64()), state.ID.ValueString(), group)
 	if err != nil {
 		resp.Diagnostics.AddError("Error updating IP group", err.Error())
 		return
