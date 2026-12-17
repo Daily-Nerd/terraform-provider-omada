@@ -1367,8 +1367,8 @@ func TestUpdateIPGroup(t *testing.T) {
 
 	server := mockOmadaServer(t, map[string]http.HandlerFunc{
 		"/sites/site-1/setting/profiles/groups/0/ipg-1": func(w http.ResponseWriter, r *http.Request) {
-			if r.Method != http.MethodPut {
-				t.Errorf("expected PUT, got %s", r.Method)
+			if r.Method != http.MethodPatch {
+				t.Errorf("expected PATCH, got %s", r.Method)
 			}
 			json.NewEncoder(w).Encode(APIResponse{
 				ErrorCode: 0,
@@ -1396,7 +1396,7 @@ func TestUpdateIPGroup_EmptyResult(t *testing.T) {
 
 	server := mockOmadaServer(t, map[string]http.HandlerFunc{
 		"/sites/site-1/setting/profiles/groups/0/ipg-1": func(w http.ResponseWriter, r *http.Request) {
-			if r.Method == http.MethodPut {
+			if r.Method == http.MethodPatch {
 				json.NewEncoder(w).Encode(APIResponse{
 					ErrorCode: 0,
 					Result:    json.RawMessage(`{}`),
@@ -1647,9 +1647,9 @@ func TestCIDRSplitHelper(t *testing.T) {
 	}
 }
 
-// TestIPGroup_UpdateUsesPUT asserts UpdateIPGroup uses PUT (not PATCH) to
-// /setting/profiles/groups/{id}, mirroring the ACL update fix on this branch.
-func TestIPGroup_UpdateUsesPUT(t *testing.T) {
+// TestIPGroup_UpdateUsesPATCH asserts UpdateIPGroup uses PATCH, matching the
+// controller web UI contract (edit: /setting/profiles/groups/{type}/{groupId}, method patch).
+func TestIPGroup_UpdateUsesPATCH(t *testing.T) {
 	updated := IPGroup{
 		ID: "ipg-1", Name: "Updated Group", Type: 0,
 		IPList: []IPGroupEntry{{IP: "10.0.0.0", Mask: 8}},
@@ -1657,8 +1657,8 @@ func TestIPGroup_UpdateUsesPUT(t *testing.T) {
 
 	server := mockOmadaServer(t, map[string]http.HandlerFunc{
 		"/sites/site-1/setting/profiles/groups/0/ipg-1": func(w http.ResponseWriter, r *http.Request) {
-			if r.Method != http.MethodPut {
-				t.Errorf("expected PUT on profiles/groups/{id}, got %s", r.Method)
+			if r.Method != http.MethodPatch {
+				t.Errorf("expected PATCH on profiles/groups/{type}/{id}, got %s", r.Method)
 			}
 			json.NewEncoder(w).Encode(APIResponse{
 				ErrorCode: 0,
@@ -3152,7 +3152,7 @@ func TestIPGroup_SingleGroupPaths(t *testing.T) {
 				_, err := c.UpdateIPGroup(context.Background(), "site-1", 0, "ipg-1", &IPGroup{Name: "g"})
 				return err
 			},
-			wantMethod: http.MethodPut,
+			wantMethod: http.MethodPatch,
 			wantPath:   prefix + "0/ipg-1",
 		},
 		{
@@ -3161,7 +3161,7 @@ func TestIPGroup_SingleGroupPaths(t *testing.T) {
 				_, err := c.UpdateIPGroup(context.Background(), "site-1", 1, "ipg-2", &IPGroup{Name: "g"})
 				return err
 			},
-			wantMethod: http.MethodPut,
+			wantMethod: http.MethodPatch,
 			wantPath:   prefix + "1/ipg-2",
 		},
 		{
