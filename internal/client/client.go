@@ -2603,7 +2603,13 @@ type SwitchPort struct {
 	ProfileVlanOverrideEnable bool              `json:"profileVlanOverrideEnable"`
 	Operation                 string            `json:"operation,omitempty"`
 	MirroredPorts             []MirroredPortRef `json:"mirroredPorts,omitempty"`
-	Speed                     int               `json:"speed"`
+	// Speed is the LIVE negotiated link speed (api/v2 mirrors portStatus.linkSpeed).
+	// It is an observation, never the configured value.
+	Speed int `json:"speed"`
+	// LinkSpeed and Duplex are the CONFIGURED values, only present on the
+	// per-port detail endpoint. nil when the detail read was not available.
+	LinkSpeed *int `json:"linkSpeed,omitempty"`
+	Duplex    *int `json:"duplex,omitempty"`
 }
 
 // SwitchPortV2 is the openapi/v1 PATCH body for a single switch port.
@@ -2771,36 +2777,6 @@ func (c *Client) UpdateSwitchConfig(ctx context.Context, siteID, mac string, con
 	return &updated, nil
 }
 
-// speedToLinkSpeedDuplex maps the Terraform schema speed code to the openapi/v1
-// {linkSpeed, duplex} pair captured from a live SG3218XP-M2 controller.
-// Only confirmed entries are listed; unknown codes fall back to (0,0) = auto-negotiate.
-// Reference: GitHub issue #40 / design ADR-3.
-//
-// Speed code meanings (api/v2 schema):
-//
-//	0 = auto-neg, 1 = 10Mb HD, 2 = 10Mb FD, 3 = 100Mb HD, 4 = 100Mb FD,
-//	5 = 1Gb FD,   6 = 2.5Gb FD, 7 = 5Gb FD,  8 = 10Gb FD
-var speedToLinkSpeedDuplex = map[int]struct{ LinkSpeed, Duplex int }{
-	0: {0, 0}, // auto-neg
-	3: {2, 1}, // 100Mb HD
-	4: {2, 2}, // 100Mb FD
-	5: {3, 2}, // 1Gb FD
-	6: {4, 2}, // 2.5Gb FD
-	// Codes 1,2,7,8 have no confirmed openapi linkSpeed values.
-	// They fall back to (0,0) auto-negotiate — safe universal default.
-}
-
-// SpeedToLinkDuplex translates a Terraform schema speed code to the
-// openapi/v1 linkSpeed and duplex integer pair. Unknown speed codes fall back
-// to (0,0) (auto-negotiate). Exported so the resource layer can use it in
-// buildSwitchPortV2Body without duplicating the table.
-func SpeedToLinkDuplex(speed int) (linkSpeed, duplex int) {
-	if pair, ok := speedToLinkSpeedDuplex[speed]; ok {
-		return pair.LinkSpeed, pair.Duplex
-	}
-	return 0, 0
-}
-
 // UpdateSwitchPort updates a single port on a switch via PATCH /switches/{mac}/ports/{port}.
 // This endpoint works universally across all switch series without the /es/ prefix.
 func (c *Client) UpdateSwitchPort(ctx context.Context, siteID, mac string, port int, config map[string]interface{}) error {
@@ -2925,7 +2901,21 @@ func (c *Client) GetSwitchPort(ctx context.Context, siteID, mac string, port int
 	}
 	for i := range cfg.Ports {
 		if cfg.Ports[i].Port == port {
-			return &cfg.Ports[i], nil
+			p := &cfg.Ports[i]
+			// The switch config only carries the live `speed`. The configured
+			// linkSpeed/duplex live on the per-port detail endpoint. Best
+			// effort: without it the configured fields stay nil and callers
+			// fall back to prior state.
+			if resp, derr := c.doSiteRequest(ctx, siteID, http.MethodGet, fmt.Sprintf("/switches/%s/ports/%d", mac, port), nil); derr == nil {
+				var detail struct {
+					LinkSpeed *int `json:"linkSpeed"`
+					Duplex    *int `json:"duplex"`
+				}
+				if json.Unmarshal(resp.Result, &detail) == nil {
+					p.LinkSpeed, p.Duplex = detail.LinkSpeed, detail.Duplex
+				}
+			}
+			return p, nil
 		}
 	}
 	return nil, fmt.Errorf("port %d not found on switch %s (switch has %d ports)", port, mac, len(cfg.Ports))
@@ -3282,13 +3272,23 @@ func (c *Client) CreateIPGroup(ctx context.Context, siteID string, group *IPGrou
 	return c.GetIPGroup(ctx, siteID, groupID)
 }
 
+// ipGroupPath is the single owner of the per-group endpoint path
+// /setting/profiles/groups/{groupType}/{id}. The controller rejects the path
+// without the {groupType} segment with -1600 "Unsupported request path", so
+// every operation that addresses one group must build its path here.
+func ipGroupPath(groupType int, groupID string) string {
+	return fmt.Sprintf("/setting/profiles/groups/%d/%s", groupType, groupID)
+}
+
 // UpdateIPGroup updates an existing IP group via PUT.
-// Endpoint: PUT /setting/profiles/groups/{id} (v6/ER707 path).
+// Endpoint: PUT /setting/profiles/groups/{groupType}/{id} (v6/ER707 path).
+// groupType is the type of the existing group (read from state), not the type
+// of the new body.
 // The v6/ER707 controller returns -1600 ("Unsupported request path") for PATCH
 // on profiles/groups endpoints; PUT is the correct verb per the UI-observed API
 // contract (same fix applied to UpdateACLRule on this branch).
-func (c *Client) UpdateIPGroup(ctx context.Context, siteID, groupID string, group *IPGroup) (*IPGroup, error) {
-	resp, err := c.doSiteRequest(ctx, siteID, http.MethodPut, fmt.Sprintf("/setting/profiles/groups/%s", groupID), group.toWire())
+func (c *Client) UpdateIPGroup(ctx context.Context, siteID string, groupType int, groupID string, group *IPGroup) (*IPGroup, error) {
+	resp, err := c.doSiteRequest(ctx, siteID, http.MethodPut, ipGroupPath(groupType, groupID), group.toWire())
 	if err != nil {
 		return nil, err
 	}
@@ -3309,7 +3309,7 @@ func (c *Client) UpdateIPGroup(ctx context.Context, siteID, groupID string, grou
 // (IP-only) groups, but the parameter is explicit so callers can pass the
 // value read from state rather than hardcoding a constant.
 func (c *Client) DeleteIPGroup(ctx context.Context, siteID string, groupType int, groupID string) error {
-	_, err := c.doSiteRequest(ctx, siteID, http.MethodDelete, fmt.Sprintf("/setting/profiles/groups/%d/%s", groupType, groupID), nil)
+	_, err := c.doSiteRequest(ctx, siteID, http.MethodDelete, ipGroupPath(groupType, groupID), nil)
 	return err
 }
 

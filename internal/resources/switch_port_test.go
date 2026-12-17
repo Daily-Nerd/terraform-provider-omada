@@ -37,10 +37,10 @@ func TestSwitchPort_SpeedToLinkDuplex_Table(t *testing.T) {
 		{4, 2, 2}, // 100Mb FD
 		{5, 3, 2}, // 1Gb FD
 		{6, 4, 2}, // 2.5Gb FD
-		{1, 0, 0}, // gap — fallback auto
-		{2, 0, 0}, // gap — fallback auto
-		{7, 0, 0}, // gap — fallback auto
-		{8, 0, 0}, // gap — fallback auto
+		{1, 1, 1}, // 10Mb HD
+		{2, 1, 2}, // 10Mb FD
+		{7, 5, 2}, // 10Gb FD
+		{8, 0, 0}, // unknown — fallback auto
 	}
 	for _, tc := range cases {
 		ls, d := client.SpeedToLinkDuplex(tc.speed)
@@ -474,7 +474,9 @@ func TestSwitchPort_ApplyToModel(t *testing.T) {
 		UntagNetworkIDs:       []string{"net-3"},
 		VoiceNetworkEnable:    true,
 		VoiceDscpEnable:       true,
-		Speed:                 5,
+		Speed:                 3, // live link, must not leak into state
+		LinkSpeed:             intPtr(3),
+		Duplex:                intPtr(2),
 	}
 
 	model := &SwitchPortResourceModel{
@@ -868,3 +870,38 @@ func TestSwitchPort_ApplyToModel_MirroredPortsPopulated(t *testing.T) {
 		t.Errorf("MirroredPorts = %v, want 3 elements", ports)
 	}
 }
+
+// TestApplySwitchPortToModel_SpeedIsConfiguredNotLive reproduces the live
+// failure: port 11 negotiated 1000M (api/v2 speed=3) but is configured auto.
+// Applying speed=0 must read back 0, not the live 3.
+func TestApplySwitchPortToModel_SpeedIsConfiguredNotLive(t *testing.T) {
+	zero := 0
+	two := 2
+	three := 3
+	tests := []struct {
+		name      string
+		p         client.SwitchPort
+		prior     types.Int64
+		wantSpeed int64
+	}{
+		{"auto configured, live 1G", client.SwitchPort{Speed: 3, LinkSpeed: &zero, Duplex: &zero}, types.Int64Unknown(), 0},
+		{"configured 1G FD", client.SwitchPort{Speed: 3, LinkSpeed: &three, Duplex: &two}, types.Int64Unknown(), 5},
+		{"unmapped pair keeps prior", client.SwitchPort{Speed: 3, LinkSpeed: &three, Duplex: &zero}, types.Int64Value(5), 5},
+		{"no detail keeps prior", client.SwitchPort{Speed: 3}, types.Int64Value(0), 0},
+		{"no detail, no prior is auto", client.SwitchPort{Speed: 3}, types.Int64Unknown(), 0},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			m := SwitchPortResourceModel{Speed: tt.prior}
+			p := tt.p
+			if err := applySwitchPortToModel(context.Background(), &m, &p); err != nil {
+				t.Fatal(err)
+			}
+			if m.Speed.ValueInt64() != tt.wantSpeed {
+				t.Errorf("Speed = %d, want %d", m.Speed.ValueInt64(), tt.wantSpeed)
+			}
+		})
+	}
+}
+
+func intPtr(i int) *int { return &i }
