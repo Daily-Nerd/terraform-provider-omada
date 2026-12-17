@@ -2,6 +2,14 @@
 
 > **Fork point.** This changelog continues from `emanuelbesliu/terraform-provider-tplink-omada` v2.1.1. The Daily-Nerd fork resets versioning to `0.x.y` to signal a different lineage. Upstream history is preserved below for reference.
 
+## [0.3.2](https://github.com/Daily-Nerd/terraform-provider-omada/compare/v0.3.1...v0.3.2) (2026-12-17)
+
+
+### Bug Fixes
+
+* **ip_group:** use PATCH for updates per controller UI contract ([#73](https://github.com/Daily-Nerd/terraform-provider-omada/issues/73)) ([c032a67](https://github.com/Daily-Nerd/terraform-provider-omada/commit/c032a67564fdd2343e7cc782bd21b770af733345))
+* **network:** send and read secondary DHCP DNS as sndDns ([#75](https://github.com/Daily-Nerd/terraform-provider-omada/issues/75)) ([b22ea5b](https://github.com/Daily-Nerd/terraform-provider-omada/commit/b22ea5b9e2ab494a6affbc5436aeb2f8f44c53c8))
+
 ## [0.3.1](https://github.com/Daily-Nerd/terraform-provider-omada/compare/v0.3.0...v0.3.1) (2026-12-17)
 
 
