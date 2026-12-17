@@ -1,0 +1,22 @@
+{
+  "_source": "Captured from the controller UI's PUT /openapi/v1/{omadacId}/sites/{siteId}/networks/{networkId}/confirm (2026-12-17). Ids, names and addresses sanitized; DNS servers are public resolvers.",
+  "lanNetwork": {
+    "name": "example",
+    "vlanType": 0,
+    "vlan": 110,
+    "gatewaySubnet": "192.0.2.1/24",
+    "id": "{networkId}",
+    "dhcpSettings": {
+      "enable": true,
+      "ipRangePool": [{"ipaddrStart": "192.0.2.100", "ipaddrEnd": "192.0.2.250"}],
+      "dhcpns": "manual",
+      "priDns": "1.1.1.1",
+      "sndDns": "9.9.9.9",
+      "leasetime": 120,
+      "gatewayMode": "auto",
+      "options": [],
+      "ipRangeStart": 3221225828,
+      "ipRangeEnd": 3221225978
+    }
+  }
+}
