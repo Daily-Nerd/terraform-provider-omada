@@ -3280,15 +3280,16 @@ func ipGroupPath(groupType int, groupID string) string {
 	return fmt.Sprintf("/setting/profiles/groups/%d/%s", groupType, groupID)
 }
 
-// UpdateIPGroup updates an existing IP group via PUT.
-// Endpoint: PUT /setting/profiles/groups/{groupType}/{id} (v6/ER707 path).
+// UpdateIPGroup updates an existing IP group via PATCH.
+// Endpoint: PATCH /setting/profiles/groups/{groupType}/{id}.
 // groupType is the type of the existing group (read from state), not the type
 // of the new body.
-// The v6/ER707 controller returns -1600 ("Unsupported request path") for PATCH
-// on profiles/groups endpoints; PUT is the correct verb per the UI-observed API
-// contract (same fix applied to UpdateACLRule on this branch).
+// Contract source: the controller web UI bundle edits a group with
+// edit: `/setting/profiles/groups/${type}/${groupId}` and method "patch".
+// PUT on this path is rejected with -1600 "Unsupported request path". Do not
+// copy the PUT used by UpdateACLRule: verbs are per resource, not shared.
 func (c *Client) UpdateIPGroup(ctx context.Context, siteID string, groupType int, groupID string, group *IPGroup) (*IPGroup, error) {
-	resp, err := c.doSiteRequest(ctx, siteID, http.MethodPut, ipGroupPath(groupType, groupID), group.toWire())
+	resp, err := c.doSiteRequest(ctx, siteID, http.MethodPatch, ipGroupPath(groupType, groupID), group.toWire())
 	if err != nil {
 		return nil, err
 	}
