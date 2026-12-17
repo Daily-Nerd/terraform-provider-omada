@@ -2,6 +2,13 @@
 
 > **Fork point.** This changelog continues from `emanuelbesliu/terraform-provider-tplink-omada` v2.1.1. The Daily-Nerd fork resets versioning to `0.x.y` to signal a different lineage. Upstream history is preserved below for reference.
 
+## [0.3.1](https://github.com/Daily-Nerd/terraform-provider-omada/compare/v0.3.0...v0.3.1) (2026-12-17)
+
+
+### Bug Fixes
+
+* ip_group update path, switch_port speed codes, ip_group type drift ([#71](https://github.com/Daily-Nerd/terraform-provider-omada/issues/71)) ([1afdd00](https://github.com/Daily-Nerd/terraform-provider-omada/commit/1afdd002540c234446f85bfe54a8113e505619bc))
+
 ## [0.3.0](https://github.com/Daily-Nerd/terraform-provider-omada/compare/v0.2.0...v0.3.0) (2026-12-09)
 
 
