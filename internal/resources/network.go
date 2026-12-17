@@ -520,7 +520,7 @@ func applyNetworkToModel(ctx context.Context, m *NetworkResourceModel, n *client
 		}
 		// Always set as StringValue (empty when unset) — see Default in
 		// schema above for the rationale. The legacy /api/v2 list endpoint
-		// emits the openapi/v1 wire shape ("priDns" / "secondaryDns"), so
+		// emits the openapi/v1 wire shape ("priDns" / "sndDns"), so
 		// we read straight from the renamed Go fields.
 		m.DhcpDnsPrimary = types.StringValue(n.DHCPSettings.PriDns)
 		m.DhcpDnsSecondary = types.StringValue(n.DHCPSettings.SecondaryDns)

@@ -136,7 +136,7 @@ type DHCPSettings struct {
 	// Dhcpns is the DNS source: "auto" (use gateway DNS) or "manual"
 	// (use PriDns / SecondaryDns fields). Optional — controller defaults
 	// to "auto". The legacy /api/v2 list endpoint returns the same
-	// openapi/v1 wire format here ("dhcpns", "priDns", "secondaryDns").
+	// openapi/v1 wire format here ("dhcpns", "priDns", "sndDns").
 	Dhcpns string `json:"dhcpns,omitempty"`
 	// PriDns / SecondaryDns are the per-network DNS servers handed out as
 	// DHCP option 6 when Dhcpns == "manual". Empty strings are stripped via
@@ -145,7 +145,7 @@ type DHCPSettings struct {
 	// wrong — the controller's /api/v2 GET emits openapi/v1-style tags, so
 	// the old names silently dropped priDns on Read after Update.
 	PriDns       string `json:"priDns,omitempty"`
-	SecondaryDns string `json:"secondaryDns,omitempty"`
+	SecondaryDns string `json:"sndDns,omitempty"`
 	// IPRangePool enables multiple IP range pools per DHCP scope. Mutually
 	// exclusive with the single IPAddrStart/IPAddrEnd pair on some
 	// firmware versions; consult controller behavior before mixing.
@@ -1089,7 +1089,7 @@ type InterfaceLanNetwork struct {
 //   - "dhcpns"       — source flag: "auto" | "manual" (was dhcpns1/dhcpns2
 //     in legacy, conflated; openapi/v1 keeps the source distinct)
 //   - "priDns"       — primary DNS handed out to clients
-//   - "secondaryDns" — secondary DNS
+//   - "sndDns"        — secondary DNS
 //
 // Sending the legacy dhcpns1/dhcpns2 tags here makes the controller silently
 // treat the request as "DNS source unchanged" and ignore the overrides.
@@ -1104,7 +1104,7 @@ type InterfaceDHCPSettings struct {
 	// Only meaningful when Dhcpns == "manual". omitempty keeps the
 	// controller in "auto" gateway-DNS mode when unset.
 	PriDns       string        `json:"priDns,omitempty"`
-	SecondaryDns string        `json:"secondaryDns,omitempty"`
+	SecondaryDns string        `json:"sndDns,omitempty"`
 	LeaseTime    int           `json:"leasetime"`
 	GatewayMode  string        `json:"gatewayMode"`
 	Options      []interface{} `json:"options"`
